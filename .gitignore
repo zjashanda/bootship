@@ -1,0 +1,4 @@
+plan.md
+record/
+__pycache__/
+*.py[cod]

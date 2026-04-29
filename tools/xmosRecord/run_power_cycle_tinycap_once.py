@@ -227,11 +227,11 @@ def main() -> int:
     parser.add_argument("--boot-timeout", type=float, default=90.0)
     parser.add_argument("--stable-wait", type=float, default=10.0)
     parser.add_argument("--remote-dir", default="/data/record")
-    parser.add_argument("--host-audio-path", default="/data/sao.wav")
+    parser.add_argument("--host-audio-path", default="/data/sao40s.wav")
     parser.add_argument("--host-file-timeout", type=float, default=120.0)
-    parser.add_argument("--play-command", default="tinyplay /data/sao.wav &")
-    parser.add_argument("--tinycap-extra", default="-d 0 -c 8 -r 48000 -b 16 -p 512")
-    parser.add_argument("--duration", type=float, default=40.0)
+    parser.add_argument("--play-command", default="tinyplay /data/sao40s.wav &")
+    parser.add_argument("--tinycap-extra", default="-d 0 -c 8 -r 16000 -b 16 -p 512 -T 50")
+    parser.add_argument("--duration", type=float, default=50.0)
     parser.add_argument("--size-tolerance", type=float, default=0.08)
     parser.add_argument("--after-stop-wait", type=float, default=3.0)
     parser.add_argument("--shell-first", action="store_true", help="Try non-root playback/capture before root retry.")
@@ -251,7 +251,7 @@ def main() -> int:
 
     remote_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     remote_pcm = f"{args.remote_dir.rstrip('/')}/{remote_timestamp}.pcm"
-    expected_bytes = int(48000 * 8 * 2 * args.duration)
+    expected_bytes = int(16000 * 8 * 2 * args.duration)
     errors: list[str] = []
     summary: dict[str, Any] = {
         "task_dir": str(task_dir),

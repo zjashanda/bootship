@@ -18,11 +18,11 @@ from serial.tools import list_ports
 
 
 DEFAULT_COMMAND = "tinyplay /data/sao.wav"
-CSK_PORT = "COM46"
+CSK_PORT = "COM4"
 CSK_BAUD = 921600
-HOST_PORT = "COM48"
+HOST_PORT = "COM7"
 HOST_BAUD = 115200
-POWER_PORT = "COM49"
+POWER_PORT = "COM5"
 POWER_BAUD = 115200
 EXPECTED_BYTES_60S = 46_080_000
 REBOOT_KEYWORDS = (
@@ -360,7 +360,7 @@ def power_cycle_with_retries(
             off_result = {"ok": False, "error": str(exc), "command": "uut-switch4.off"}
             on_result = {"ok": False, "error": str(exc), "command": "uut-switch4.on"}
             on_time = time.monotonic()
-            append_log(tool_log, lock, f"[{now_text()}] COM49 open/power command failed: {exc}\n")
+            append_log(tool_log, lock, f"[{now_text()}] power port open/power command failed: {exc}\n")
 
         reboot_result = wait_for_reboot_and_ready(
             csk=csk,
@@ -655,7 +655,7 @@ def send_playback_with_root_fallback(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Power-cycle device, keep COM46/COM47 logs, record once, and analyze PCM.")
+    parser = argparse.ArgumentParser(description="Power-cycle device, keep serial logs, record once, and analyze PCM.")
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
     parser.add_argument("--task-name", default=None)
     parser.add_argument("--duration", type=int, default=60)

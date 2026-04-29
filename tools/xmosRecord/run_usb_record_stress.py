@@ -32,6 +32,24 @@ def write_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def parse_stop_at(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            pass
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            parsed = datetime.strptime(value, fmt)
+            now = datetime.now()
+            return now.replace(hour=parsed.hour, minute=parsed.minute, second=parsed.second, microsecond=0)
+        except ValueError:
+            pass
+    raise ValueError("--stop-at must be HH:MM, HH:MM:SS, YYYY-MM-DD HH:MM, or YYYY-MM-DD HH:MM:SS")
+
+
 def append_err_record(path: Path, iteration: int, remote_pcm: str, errors: list[str]) -> None:
     if not errors:
         return
@@ -399,11 +417,11 @@ def main() -> int:
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
     parser.add_argument("--task-name", default=None)
     parser.add_argument("--iterations", type=int, default=5)
-    parser.add_argument("--csk-port", default="COM14")
+    parser.add_argument("--csk-port", default="COM4")
     parser.add_argument("--csk-baud", type=int, default=921600)
-    parser.add_argument("--host-port", default="COM13")
+    parser.add_argument("--host-port", default="COM7")
     parser.add_argument("--host-baud", type=int, default=115200)
-    parser.add_argument("--power-port", default="COM15")
+    parser.add_argument("--power-port", default="COM5")
     parser.add_argument("--power-baud", type=int, default=115200)
     parser.add_argument("--max-power-retries", type=int, default=3)
     parser.add_argument("--max-same-record-restarts", type=int, default=3)
@@ -411,26 +429,37 @@ def main() -> int:
     parser.add_argument("--power-read-seconds", type=float, default=2.0)
     parser.add_argument("--boot-timeout", type=float, default=90.0)
     parser.add_argument("--stable-wait", type=float, default=10.0)
-    parser.add_argument("--remote-record-root", default="/mnt/media_rw/sda1/record")
+    parser.add_argument("--remote-record-root", default="/data/record")
     parser.add_argument("--records-per-dir", type=int, default=100)
     parser.add_argument("--task-remote-dir-name", default=None)
     parser.add_argument("--host-audio-path", default="/data/sao40s.wav")
     parser.add_argument("--host-file-timeout", type=float, default=120.0)
-    parser.add_argument("--tinycap-extra", default="-d 0 -c 8 -r 48000 -b 16 -p 512 -T 50")
+    parser.add_argument("--tinycap-extra", default="-d 0 -c 8 -r 16000 -b 16 -p 512 -T 50")
     parser.add_argument("--record-seconds", type=float, default=50.0)
     parser.add_argument("--check-delay", type=float, default=55.0)
     parser.add_argument("--capture-start-timeout", type=float, default=15.0)
     parser.add_argument("--play-retry-count", type=int, default=10)
     parser.add_argument("--play-retry-interval", type=float, default=3.0)
-    parser.add_argument("--sample-rate", type=int, default=48000)
+    parser.add_argument("--sample-rate", type=int, default=16000)
     parser.add_argument("--channels", type=int, default=8)
     parser.add_argument("--bits", type=int, default=16)
-    parser.add_argument("--expected-file-bytes", type=int, default=38404140)
+    parser.add_argument("--expected-file-bytes", type=int, default=12812332)
     parser.add_argument("--size-tolerance", type=float, default=0.08)
     parser.add_argument("--sync-timeout", type=float, default=180.0)
     parser.add_argument("--post-sync-wait", type=float, default=1.0)
     parser.add_argument("--after-stop-wait", type=float, default=3.0)
+    parser.add_argument("--stop-at", default=None, help="Stop starting new iterations at local time, e.g. 17:00.")
+    parser.add_argument(
+        "--min-start-seconds",
+        type=float,
+        default=0.0,
+        help="With --stop-at, do not start a new iteration unless at least this many seconds remain.",
+    )
     args = parser.parse_args()
+    try:
+        stop_at = parse_stop_at(args.stop_at)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.bucket_dirs = {}
 
     root = Path(args.root).resolve()
@@ -460,6 +489,10 @@ def main() -> int:
     summary: dict[str, Any] = {
         "task_dir": str(task_dir),
         "iterations_requested": args.iterations,
+        "stop_at": stop_at.strftime("%Y-%m-%d %H:%M:%S") if stop_at else None,
+        "min_start_seconds": args.min_start_seconds,
+        "stopped_by_time": False,
+        "stop_reason": None,
         "remote_record_root": args.remote_record_root,
         "records_per_dir": args.records_per_dir,
         "task_remote_dir_name": args.task_remote_dir_name,
@@ -490,6 +523,23 @@ def main() -> int:
         host.start()
         time.sleep(2.0)
         for index in range(1, args.iterations + 1):
+            if stop_at is not None:
+                remaining = (stop_at - datetime.now()).total_seconds()
+                if remaining <= 0:
+                    summary["stopped_by_time"] = True
+                    summary["stop_reason"] = f"stop_at reached before iteration {index}"
+                    once.append_log(tool_log, log_lock, f"[{once.now_text()}] {summary['stop_reason']}\n")
+                    print(summary["stop_reason"], flush=True)
+                    break
+                if remaining < args.min_start_seconds:
+                    summary["stopped_by_time"] = True
+                    summary["stop_reason"] = (
+                        f"remaining {remaining:.1f}s is less than min_start_seconds "
+                        f"{args.min_start_seconds:.1f}s before iteration {index}"
+                    )
+                    once.append_log(tool_log, log_lock, f"[{once.now_text()}] {summary['stop_reason']}\n")
+                    print(summary["stop_reason"], flush=True)
+                    break
             print(f"第 {index}/{args.iterations} 次开始", flush=True)
             iteration = run_iteration(index, args, csk, host, tool_log, csk_log, power_log, log_lock)
             summary["iterations"].append(iteration)
@@ -499,7 +549,8 @@ def main() -> int:
             summary["fail_count"] = len(summary["iterations"]) - ok_count
             summary["remote_bucket_dirs"] = args.bucket_dirs
             summary["finished"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            summary["ok"] = summary["fail_count"] == 0 and len(summary["iterations"]) == args.iterations
+            completed_all = len(summary["iterations"]) == args.iterations
+            summary["ok"] = summary["fail_count"] == 0 and (completed_all or summary["stopped_by_time"])
             write_json(summary_path, summary)
             size = iteration.get("remote_check", {}).get("size_bytes")
             delta = None if size is None else int(size) - int(args.expected_file_bytes)
@@ -536,7 +587,8 @@ def main() -> int:
     summary["ok_count"] = ok_count
     summary["fail_count"] = len(summary["iterations"]) - ok_count
     summary["remote_bucket_dirs"] = args.bucket_dirs
-    summary["ok"] = not fatal_errors and summary["fail_count"] == 0 and len(summary["iterations"]) == args.iterations
+    completed_all = len(summary["iterations"]) == args.iterations
+    summary["ok"] = not fatal_errors and summary["fail_count"] == 0 and (completed_all or summary["stopped_by_time"])
     summary["finished"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     write_json(summary_path, summary)
     print(
