@@ -190,7 +190,77 @@ description: '用于 D:\revolution4s\obu\bootship 项目的设备侧命令录音
 
 ## 历史注意
 
+
 - 早期朝歌流程曾直接写 `/mnt/media_rw/sda1/record`，后续默认已改为 `/data/record`；如果用户临时要求直接写 U 盘，必须每条录完 `sync`，否则下一轮上下电可能导致文件变小或截断。
 - 早期工具名 `tools\xmosRecord\run_usb_record_stress.py` 中的 `usb` 指设备侧 U 盘/挂载路径，不是 Windows USB 声卡录音；后续脚本应优先按本 skill 的 `/data/record` 和设备方案规则更新。
 - `task_20260428_180433_48k_d0d2_500_data_spacecheck` 是创维连续播录压测，不包含 `COM15` 上下电，不能作为上下电重启压测证据。
 - 如果用户只要求连续播录，必须在任务名、summary 和终端输出中明确标记“未执行上下电”。
+
+## 双设备独立压测（共享上下电队列）
+
+当前双设备压测不再要求朝歌和创维同步完成同一轮。使用 `tools\xmosRecord\run_dual_independent_usb_record_stress.py`：
+
+- `COM5 @ 115200` 只作为共享上下电控制串口，由队列串行执行上下电请求。
+- 朝歌和创维各自独立循环：申请上下电、等待本设备启动、执行本设备播录音、校验文件；某一台失败不阻塞另一台继续压测。
+- 队列只串行化上下电命令；设备启动等待和播录音阶段并行运行。
+- 录音均写入各自设备的 `/data/record/<时间戳目录>`；单目录 100 条，满 100 条换新时间戳目录。
+- 每台设备每 10 条检查一次 `/data/record` 剩余空间；只有明确解析到剩余空间且小于 1G 时，才停止该设备继续启动新一轮。若串口环境异常或 `df` 输出未解析到，只记录告警，不停止任务。
+
+### 当前双设备参数
+
+- 朝歌：
+  - CSK 日志串口：`COM13 @ 921600`
+  - 上位机串口：`COM14 @ 115200`
+  - 上下电命令：`uut-switch4.off` / `uut-switch4.on`
+  - 录音流程：`stop iflytek_audio_middleware`，`tinyplay /data/sao40s.wav &`，`tinycap <录音文件>.pcm -d 0 -c 8 -r 16000 -b 16 -p 512 -T 50`
+  - 正常文件大小：`12,812,332` 字节
+- 创维：
+  - CSK 日志串口：`COM9 @ 921600`
+  - 上位机串口：当前电脑识别为 `COM12 @ 921600`（如设备枚举为其它端口，按实际端口覆盖）
+  - 上下电命令：`uut-switch3.off` / `uut-switch3.on`
+  - 录音流程：`stop audioserver`，`tinymix -D 0 0 110`，先后台执行 `tinycap <录音文件>.pcm -D 0 -d 2 -c 8 -r 48000 -b 16 -T 30 &`，再执行 `tinyplay /data/sao40s.wav -D 0 -d 2 &`
+  - 正常文件大小：`23,068,716` 字节
+
+### 跑到指定时间
+
+```powershell
+python -X utf8 tools\xmosRecord\run_dual_independent_usb_record_stress.py --devices both --task-name task_$(Get-Date -Format yyyyMMdd_HHmmss)_dual_independent_until_0830 --iterations 9999 --stop-at "2026-04-30 08:30" --min-start-seconds 180 --power-port COM5 --power-baud 115200 --chaoge-csk-port COM13 --chaoge-csk-baud 921600 --chaoge-host-port COM14 --chaoge-host-baud 115200 --chaoge-power-prefix uut-switch4 --chuangwei-csk-port COM9 --chuangwei-csk-baud 921600 --chuangwei-host-port COM12 --chuangwei-host-baud 921600 --chuangwei-power-prefix uut-switch3 --remote-record-root /data/record --records-per-dir 100 --disk-check-interval 10 --min-free-bytes 1073741824
+```
+
+## 输出要求
+
+- 终端每次迭代都输出：`第 N/M 次开始` 和 `第 N/M 次结束 PASS/FAIL ...`；双设备独立脚本按设备分别输出，例如 `朝歌 第 N/M 次...`、`创维 第 N/M 次...`。
+- 本地任务目录必须包含各设备 CSK 日志、上位机日志、共享上下电日志、`tool.log`、`summary.json`；如有异常则包含 `errRecord.txt`。
+- `summary.json` 记录每条录音路径、分桶目录、大小、重试次数、错误原因、空间检查结果和停止原因。
+- 双设备独立脚本额外写入共享上下电队列日志，便于追踪 `COM5` 上每次 `uut-switch*.off/on` 操作。
+
+## 长虹四设备方案（共享上下电队列）
+
+使用：`tools\xmosRecord\run_changhong_quad_record_check.py`。
+
+- 四台设备各自独立使用自己的 CSK/上位机串口；只有上下电共用 `COM14 @ 115200`，由队列串行执行。
+- 上下电命令使用正确拼写 `uut-switch*.off/on`。
+- 不查询设备剩余空间；每次开机后录音前等待 `/mnt/media_rw/sda1` 在 `/proc/mounts` 中真实挂载，默认最多等待 120 秒，避免刚开机 U 盘未就绪时误写到假目录。
+- 录音保存到各自设备的 `/mnt/media_rw/sda1/bsrecord/<时间戳目录>`，单目录最多 100 条。
+- 录音流程：`stop iflytek_audio_middleware`，`tinyplay /data/sao40s.wav &`，`tinycap <录音文件>.pcm -d 0 -c 8 -r 16000 -b 16 -p 512 -T 50`。
+- 正常文件大小按当前 16k/8ch/16bit/50s 环境校验为 `12,812,332` 字节。
+
+### 当前长虹四设备参数
+
+- 长虹1：CSK `COM4 @ 921600`，上位机 `COM5 @ 115200`，上下电 `uut-switch1.off/on`
+- 长虹2：CSK `COM9 @ 921600`，上位机 `COM7 @ 115200`，上下电 `uut-switch2.off/on`
+- 长虹3：CSK `COM6 @ 921600`，上位机 `COM3 @ 115200`，上下电 `uut-switch3.off/on`
+- 长虹4：CSK `COM10 @ 921600`，上位机 `COM8 @ 115200`，上下电 `uut-switch4.off/on`
+
+### 5 次链路验证
+
+```powershell
+python -X utf8 tools\xmosRecord\run_changhong_quad_record_check.py --task-name task_$(Get-Date -Format yyyyMMdd_HHmmss)_changhong_quad_try5 --iterations 5
+```
+
+### 单设备复测
+
+```powershell
+python -X utf8 tools\xmosRecord\run_changhong_quad_record_check.py --devices changhong1 --task-name task_$(Get-Date -Format yyyyMMdd_HHmmss)_changhong1_single_debug1 --iterations 1
+python -X utf8 tools\xmosRecord\run_changhong_quad_record_check.py --devices changhong3 --task-name task_$(Get-Date -Format yyyyMMdd_HHmmss)_changhong3_single_debug1 --iterations 1
+```

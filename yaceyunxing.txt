@@ -1,0 +1,42 @@
+﻿长虹1：
+录音采样率16000
+csk串口：COM4@921600
+上位机串口：COM5@115200
+上下电控制串口：COM14@115200
+上下电命令：uut-switch1.on/off
+        stop iflytek_audio_middleware
+        tinyplay /data/sao40s.wav &
+        tinycap "<远端录音文件>.pcm" -d 0 -c 8 -r 16000 -b 16 -p 512 -T 50
+长虹2：
+录音采样率16000
+csk串口：COM9@921600
+上位机串口：COM7@115200
+上下电控制串口：COM14@115200
+上下电命令：uut-switch2.on/off
+        stop iflytek_audio_middleware
+        tinyplay /data/sao40s.wav &
+        tinycap "<远端录音文件>.pcm" -d 0 -c 8 -r 16000 -b 16 -p 512 -T 50
+长虹3：
+录音采样率16000
+csk串口：COM6@921600
+上位机串口：COM3@115200
+上下电控制串口：COM14@115200
+上下电命令：uut-switch3.on/off
+        stop iflytek_audio_middleware
+        tinyplay /data/sao40s.wav &
+        tinycap "<远端录音文件>.pcm" -d 0 -c 8 -r 16000 -b 16 -p 512 -T 50
+长虹4：/mnt/media_rw/sda1/
+录音采样率16000
+csk串口：COM10@921600
+上位机串口：COM8@115200
+上下电控制串口：COM14@115200
+上下电命令：uut-switch4.on/off
+        stop iflytek_audio_middleware
+        tinyplay /data/sao40s.wav &
+        tinycap "<远端录音文件>.pcm" -d 0 -c 8 -r 16000 -b 16 -p 512 -T 50
+        
+        
+以上4台现在都测试验证一次下上电后的播音录音任务执行链路通不通。
+记住每个设备都是单独的，除了上下电使用一个串口，其他的都是自己端口运行自己的，不用查询设备还剩多少空间。上下电命令队列里排队执行。
+每次上电前默认两分钟等待u盘设备挂载成功才开始
+录音文件位置都放各自/mnt/media_rw/sda1/bsrecord下的时间戳命名的目录里，先验证5次看看情况。完成后我来看看录音情况。
