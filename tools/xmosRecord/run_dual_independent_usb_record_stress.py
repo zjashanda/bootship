@@ -370,6 +370,140 @@ def device_worker(
                         ),
                     )
 
+            if config.copy_record_root and index % args.records_per_dir == 0:
+                first_full_copy = (
+                    args.copy_all_record_root_on_first_copy
+                    and not device_summary.get("full_record_root_copy_done")
+                )
+                if first_full_copy:
+                    copy_result = dual.copy_all_record_root_to_usb(
+                        runtime=runtime,
+                        source_root=config.remote_record_root,
+                        expected_min_count=args.records_per_dir,
+                        args=args,
+                        lock=lock,
+                    )
+                    with lock:
+                        device_summary.setdefault("full_copy_checks", []).append(
+                            {"iteration": index, "source_root": config.remote_record_root, "copy": copy_result}
+                        )
+                        if copy_result.get("ok"):
+                            device_summary["full_record_root_copy_done"] = True
+                        write_json(summary_path, summary)
+                    copy_status = "PASS" if copy_result.get("ok") else "FAIL"
+                    print(
+                        f"{config.label} 第 {index}/{args.iterations} 次后首次复制全部录音 {copy_status} "
+                        f"source={config.remote_record_root} target={copy_result.get('target_root')} "
+                        f"source_count={copy_result.get('source_count')} matched={copy_result.get('target_matched_count')} "
+                        f"missing={copy_result.get('missing_count')} wrong_sizes={copy_result.get('wrong_sizes_count')}",
+                        flush=True,
+                    )
+                    if not copy_result.get("ok"):
+                        append_err_record(
+                            err_path,
+                            config.key,
+                            index,
+                            config.remote_record_root,
+                            [f"copy all record root failed: {copy_result.get('target_root')}"],
+                        )
+                    elif args.delete_source_after_copy:
+                        delete_result = dual.delete_record_root_after_full_copy(
+                            runtime=runtime,
+                            source_root=config.remote_record_root,
+                            args=args,
+                            lock=lock,
+                        )
+                        with lock:
+                            device_summary.setdefault("source_delete_all_checks", []).append(
+                                {"iteration": index, "source_root": config.remote_record_root, "delete": delete_result}
+                            )
+                            write_json(summary_path, summary)
+                        delete_status = "PASS" if delete_result.get("ok") else "FAIL"
+                        print(
+                            f"{config.label} 第 {index}/{args.iterations} 次后删除全部源录音 {delete_status} "
+                            f"source={config.remote_record_root} remaining={delete_result.get('remaining_pcm_count')} "
+                            f"error={delete_result.get('error')}",
+                            flush=True,
+                        )
+                        if not delete_result.get("ok"):
+                            append_err_record(
+                                err_path,
+                                config.key,
+                                index,
+                                config.remote_record_root,
+                                [f"delete all record root failed: {delete_result.get('error') or config.remote_record_root}"],
+                            )
+                            if args.stop_on_source_delete_fail:
+                                with lock:
+                                    device_summary["stop_reason"] = (
+                                        f"source root delete failed after {config.key} iteration {index}"
+                                    )
+                                    write_json(summary_path, summary)
+                                break
+                else:
+                    copy_result = dual.copy_bucket_to_usb(
+                        runtime=runtime,
+                        source_dir=remote_dir,
+                        expected_count=args.records_per_dir,
+                        args=args,
+                        lock=lock,
+                    )
+                    with lock:
+                        device_summary.setdefault("copy_checks", []).append(
+                            {"iteration": index, "source_dir": remote_dir, "copy": copy_result}
+                        )
+                        write_json(summary_path, summary)
+                    copy_status = "PASS" if copy_result.get("ok") else "FAIL"
+                    print(
+                        f"{config.label} 第 {index}/{args.iterations} 次后复制分桶 {copy_status} "
+                        f"source={remote_dir} target={copy_result.get('target_dir')} "
+                        f"count={copy_result.get('copied_count')}/{copy_result.get('expected_count')} "
+                        f"errors={copy_result.get('wrong_sizes')}",
+                        flush=True,
+                    )
+                    if not copy_result.get("ok"):
+                        append_err_record(
+                            err_path,
+                            config.key,
+                            index,
+                            remote_dir,
+                            [f"copy bucket failed: {copy_result.get('target_dir')}"],
+                        )
+                    elif args.delete_source_after_copy:
+                        delete_result = dual.delete_source_bucket_after_copy(
+                            runtime=runtime,
+                            source_dir=remote_dir,
+                            args=args,
+                            lock=lock,
+                        )
+                        with lock:
+                            device_summary.setdefault("source_delete_checks", []).append(
+                                {"iteration": index, "source_dir": remote_dir, "delete": delete_result}
+                            )
+                            write_json(summary_path, summary)
+                        delete_status = "PASS" if delete_result.get("ok") else "FAIL"
+                        print(
+                            f"{config.label} 第 {index}/{args.iterations} 次后删除源分桶 {delete_status} "
+                            f"source={remote_dir} remaining={delete_result.get('remaining_pcm_count')} "
+                            f"error={delete_result.get('error')}",
+                            flush=True,
+                        )
+                        if not delete_result.get("ok"):
+                            append_err_record(
+                                err_path,
+                                config.key,
+                                index,
+                                remote_dir,
+                                [f"delete source bucket failed: {delete_result.get('error') or remote_dir}"],
+                            )
+                            if args.stop_on_source_delete_fail:
+                                with lock:
+                                    device_summary["stop_reason"] = (
+                                        f"source delete failed after {config.key} iteration {index}"
+                                    )
+                                    write_json(summary_path, summary)
+                                break
+
             if index < args.iterations:
                 time.sleep(args.between_iterations_wait)
     except Exception as exc:
@@ -400,6 +534,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stable-wait", type=float, default=15.0)
     parser.add_argument("--between-iterations-wait", type=float, default=2.0)
     parser.add_argument("--remote-record-root", default="/data/record")
+    parser.add_argument("--record-root-ready-timeout", type=float, default=0.0)
     parser.add_argument("--records-per-dir", type=int, default=100)
     parser.add_argument("--capture-start-timeout", type=float, default=15.0)
     parser.add_argument("--play-retry-count", type=int, default=10)
@@ -413,6 +548,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--after-stop-wait", type=float, default=3.0)
     parser.add_argument("--disk-check-interval", type=int, default=10)
     parser.add_argument("--min-free-bytes", type=int, default=1_073_741_824)
+    parser.add_argument("--copy-timeout", type=float, default=3600.0)
+    parser.add_argument("--copy-root-ready-timeout", type=float, default=120.0)
+    parser.add_argument("--copy-all-record-root-on-first-copy", action="store_true")
+    parser.add_argument("--delete-source-after-copy", action="store_true")
+    parser.add_argument("--delete-source-timeout", type=float, default=300.0)
+    parser.add_argument("--stop-on-source-delete-fail", action="store_true")
     parser.add_argument("--stop-at", default=None)
     parser.add_argument("--min-start-seconds", type=float, default=180.0)
 
@@ -421,9 +562,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--chaoge-host-port", default="COM14")
     parser.add_argument("--chaoge-host-baud", type=int, default=115200)
     parser.add_argument("--chaoge-power-prefix", default="uut-switch4")
+    parser.add_argument("--chaoge-remote-record-root", default=None)
+    parser.add_argument("--chaoge-copy-record-root", default=None)
     parser.add_argument("--chaoge-host-audio-path", default="/data/sao40s.wav")
     parser.add_argument("--chaoge-play-command", default="tinyplay /data/sao40s.wav &")
     parser.add_argument("--chaoge-stop-command", default="stop iflytek_audio_middleware")
+    parser.add_argument("--chaoge-setup-command", action="append", default=[])
+    parser.add_argument("--chaoge-capture-mode", choices=("play_then_cap", "cap_then_play"), default="play_then_cap")
     parser.add_argument("--chaoge-sample-rate", type=int, default=16000)
     parser.add_argument("--chaoge-tinycap-extra", default="-d 0 -c 8 -r 16000 -b 16 -p 512 -T 50")
     parser.add_argument("--chaoge-record-seconds", type=float, default=50.0)
@@ -436,10 +581,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--chuangwei-host-port", default="COM12")
     parser.add_argument("--chuangwei-host-baud", type=int, default=921600)
     parser.add_argument("--chuangwei-power-prefix", default="uut-switch3")
+    parser.add_argument("--chuangwei-remote-record-root", default=None)
+    parser.add_argument("--chuangwei-copy-record-root", default=None)
     parser.add_argument("--chuangwei-host-audio-path", default="/data/sao40s.wav")
     parser.add_argument("--chuangwei-play-command", default="tinyplay /data/sao40s.wav -D 0 -d 2 &")
     parser.add_argument("--chuangwei-stop-command", default="stop audioserver")
     parser.add_argument("--chuangwei-setup-command", action="append", default=["tinymix -D 0 0 110"])
+    parser.add_argument("--chuangwei-capture-mode", choices=("play_then_cap", "cap_then_play"), default="cap_then_play")
     parser.add_argument("--chuangwei-sample-rate", type=int, default=48000)
     parser.add_argument("--chuangwei-tinycap-extra", default="-D 0 -d 2 -c 8 -r 48000 -b 16 -T 30")
     parser.add_argument("--chuangwei-record-seconds", type=float, default=30.0)
@@ -513,7 +661,11 @@ def main() -> int:
         "stop_at": stop_at.strftime("%Y-%m-%d %H:%M:%S") if stop_at else None,
         "min_start_seconds": args.min_start_seconds,
         "remote_record_root": args.remote_record_root,
+        "record_root_ready_timeout": args.record_root_ready_timeout,
         "records_per_dir": args.records_per_dir,
+        "copy_all_record_root_on_first_copy": args.copy_all_record_root_on_first_copy,
+        "delete_source_after_copy": args.delete_source_after_copy,
+        "stop_on_source_delete_fail": args.stop_on_source_delete_fail,
         "disk_check_interval": args.disk_check_interval,
         "min_free_bytes": args.min_free_bytes,
         "power_queue": {
@@ -532,6 +684,8 @@ def main() -> int:
                 "record_seconds": runtime.config.record_seconds,
                 "check_delay": runtime.config.check_delay,
                 "capture_mode": runtime.config.capture_mode,
+                "remote_record_root": runtime.config.remote_record_root,
+                "copy_record_root": runtime.config.copy_record_root,
                 "stop_command": runtime.config.stop_command,
                 "setup_commands": runtime.config.setup_commands,
                 "play_command": runtime.config.play_command,
@@ -550,6 +704,11 @@ def main() -> int:
                 "label": runtime.config.label,
                 "iterations": [],
                 "disk_checks": [],
+                "copy_checks": [],
+                "full_copy_checks": [],
+                "source_delete_checks": [],
+                "source_delete_all_checks": [],
+                "full_record_root_copy_done": False,
                 "ok_count": 0,
                 "fail_count": 0,
                 "stopped_by_time": False,

@@ -1,9 +1,87 @@
 ---
 name: bootship
-description: '用于 D:\revolution4s\obu\bootship 项目的设备侧命令录音压测 skill：区分朝歌方案与创维方案，按任务同步日志/命令/上下电串口和 switch 编号，保持串口日志从任务开始持续记录到任务结束，通过设备侧 tinyplay/tinycap 录音到 /data/record 时间戳目录，按每 100 条换目录、每 10 条检查 /data 剩余空间，小于 1GiB 停止，并记录异常。'
+description: '用于 D:\revolution4s\obu\bootship 项目的 OBU/I2S 录音压测与音频质量分析 skill：支持朝歌、创维、长虹多设备方案，设备侧 tinyplay/tinycap 播录音，串口日志留证，上下电队列，/data/record 与 U 盘分桶管理，Windows ASIO/XMOS 本地录音链路，以及空白音频、数据缺失、通道错乱、隐藏质量问题、Synology 下载校验和固件对比报告。'
 ---
 
 # bootship 设备侧命令录音压测
+
+## 支持能力总览
+
+当前仓库定位为 OBU/I2S 设备录音压测与音频质量分析工具集。处理相关任务时，优先按本节选择入口，再结合后续方案细则执行。
+
+### 设备侧播录音压测
+
+- 默认使用设备侧 `tinyplay` / `tinycap` 执行播音和录音，不默认使用 Windows USB 声卡、ASIO 或 XMOS 本地录音。
+- 支持单设备完整链路：持续串口日志、上下电、等待 shell 恢复、清理声卡、播音、录音、`sync`、文件大小和格式校验。
+- 支持压测循环：固定次数、跑到指定时间、每轮终端进度输出、异常记录、重试统计和 summary 汇总。
+- 支持录音分桶：默认写入 `/data/record/<时间戳目录>`，单目录最多 100 条；也支持用户要求时阶段性复制到 U 盘。
+- 支持空间保护：任务开始和每 10 条录音检查 `/data` 剩余空间，低于 1GiB 时停止并写入停止原因。
+
+### 多设备和上下电队列
+
+- 支持朝歌方案：默认 16kHz / 8 通道 / 16-bit / 50 秒，流程为 `stop iflytek_audio_middleware`、`tinyplay /data/sao40s.wav &`、`tinycap ... -r 16000 ...`。
+- 支持创维方案：固定 48kHz / 8 通道 / 16-bit，流程为 `stop audioserver`、`tinymix -D 0 0 110`、`tinyplay -D 0 -d 2`、`tinycap -D 0 -d 2 ... -r 48000 ...`。
+- 支持朝歌 + 创维双设备压测：两台设备各自独立循环，共享上下电串口队列，某一台失败不阻塞另一台继续。
+- 支持长虹四设备压测：四台长虹设备独立 CSK/上位机串口，共享上下电队列，录音前等待 `/mnt/media_rw/sda1` 真实挂载。
+- 支持每台设备独立配置日志串口、命令串口、上下电串口、switch 编号、采样率、录音目录、复制目录和期望文件大小。
+
+### 串口日志和结果留证
+
+- 日志串口必须先于任何上下电动作启动，并持续记录到任务结束。
+- 三类串口日志分文件保存：日志/CSK 串口、命令/上位机串口、上下电控制串口。
+- 每轮写入 `[RECORD_TAG]`，必要时写入 `[POWER_TAG]`，确保录音文件、轮次和上下电证据可追溯。
+- 任务目录保留 `tool.log`、`terminal.log`、`summary.json`、`summary.jsonl`，异常时保留 `errRecord.txt`。
+- 串口等待逻辑必须使用绝对 cursor，长时间压测时避免 buffer 截断后误判 shell 未恢复。
+
+### U 盘和设备侧录音管理
+
+- 默认先写设备侧 `/data/record`，不直接写 U 盘，避免 U 盘未落盘或挂载未就绪导致文件截断。
+- 用户要求复制到 U 盘时，必须先探测真实挂载点，不能假设固定为 `/mnt/media_rw/DA0A-232B` 或 `/mnt/media_rw/sda1`。
+- 支持每 100 条复制到 U 盘 `record/<同名分桶>`，复制后 `sync` 并复查数量和每条大小。
+- 只有 U 盘目标数量和字节数全部校验通过后，才允许删除 `/data/record` 源分桶。
+- 若任务中途切换到“每 100 条复制一次”，第一次触发时必须先全量复制并校验旧分桶。
+
+### Windows ASIO / XMOS 本地录音
+
+- 仓库保留 Windows 本地录音链路，入口包括 `tools/xmosRecord/record_asio_pcm.py`、`.ps1`、`.cmd` 和历史 `.exe` 包装。
+- 默认 ASIO 设备名为 `iFlyRec USB Audio ASIO Driver`，默认格式为 48kHz / 8 通道 / 16-bit。
+- 支持列出输入设备、检查目标格式、固定时长录音和连续录音。
+- 支持上下电后设备播放，Windows 侧录音，并与模板 PCM 做时长、大小、通道 RMS、活跃窗口等对比。
+- 该链路只在用户明确要求 Windows USB 声卡、ASIO、XMOS 本地录音或模板对比时使用；常规压测仍走设备侧命令录音。
+
+### 音频质量分析和报告
+
+- 支持 WAV / PCM / RAW 音频批量扫描，优先读取 RIFF/WAVE 头，无头文件按目录口径兜底。
+- 支持空文件、空音频、近空白录音、WAV 头异常、data size 截断、整帧对齐异常检查。
+- 支持 8 通道 RMS、峰值、均值、非零比例、静音区域、分段 RMS 和通道活跃区间统计。
+- 支持数据缺失检测：整通道缺失、中间局部缺失、短时缺失段、缺失比例计算和删除候选清单。
+- 支持通道错乱候选检测：排除空白/缺失后，重点检查 1、2 通道信息是否跑到 7、8 通道，同时前 1-6 通道仍有连续回采。
+- 支持隐藏质量问题复查：削顶/饱和、DC 偏置、异常低/高音量、通道 RMS 离群、通道相关性异常、标记位形态异常。
+- 支持输出 CSV、JSON、Markdown 和 HTML 报告，并可按用户要求归档异常音频或删除明确异常文件。
+
+### 数据下载、固件和报告辅助
+
+- 支持 Synology FileStation 递归下载，账号密码从环境变量读取，输出 manifest、下载结果、summary 和进度 JSON。
+- 支持等待下载完成后校验 manifest，并继续扫描本地长虹音频数据丢失候选。
+- 支持长虹新旧固件 I2S 对比报告，包含通道形态、通道错乱候选、局部多通道丢数据和示例波形/频谱图。
+- 当前工作区 `fw/` 目录保存历史固件二进制归档，可按用户要求读取、列出、计算大小或参与报告说明；发布 skill 时不要默认上传运行日志和大批量录音数据。
+
+### 常用脚本入口
+
+| 场景 | 脚本 |
+| --- | --- |
+| 单次设备侧 tinyplay/tinycap 链路 | `tools/xmosRecord/run_power_cycle_tinycap_once.py` |
+| 单设备设备侧循环压测 | `tools/xmosRecord/run_usb_record_stress.py` |
+| 双设备共享上下电压测 | `tools/xmosRecord/run_dual_usb_record_stress.py` |
+| 双设备独立循环、共享上下电队列 | `tools/xmosRecord/run_dual_independent_usb_record_stress.py` |
+| 长虹四设备共享上下电队列 | `tools/xmosRecord/run_changhong_quad_record_check.py` |
+| Windows ASIO 本地录音 | `tools/xmosRecord/record_asio_pcm.py` |
+| Windows 录音 + 模板对比 | `tools/xmosRecord/run_xmos_record_task.py` |
+| 单文件/小批量 PCM 深度分析 | `analyze_single_pcm.py`、`analyze_pcm_v2.py`、`analyze_pcm.py` |
+| 批量空白/缺失/通道错乱分析 | `record/analyze_fw0525_empty_loss.py`、`record/analyze_fw0601_audio.py`、`record/analyze_fw0511_i2s_report.py` |
+| 隐藏质量问题复查 | `record/analyze_fw0601_hidden_issues.py` |
+| Synology 下载与校验 | `record/download_synology_changhong.py`、`record/wait_validate_analyze_changhong.py` |
+| 长虹固件对比/邮件报告 | `record/generate_changhong_firmware_compare_report.py`、`record/generate_changhong_mail_body_report.py`、`record/generate_changhong_current_i2s_review_report.py` |
 
 ## 固定约束
 
@@ -13,7 +91,7 @@ description: '用于 D:\revolution4s\obu\bootship 项目的设备侧命令录音
 - 压测使用设备侧命令录音，不使用 Windows USB 声卡、ASIO 或 XMOS 本地录音，除非用户明确要求。
 - 压测分两套设备方案：设备A叫`朝歌`，方案名`朝歌方案`；设备B叫`创维`，方案名`创维方案`。
 - 三类串口不硬绑定：每次压测开始前必须同步本轮`日志串口`、`命令串口`、`上下电串口`和`switch编号`；如果用户未更新，则使用该方案默认配置。
-- 所有录音结果默认保存到设备侧 `/data/record` 下的时间戳目录，不再默认直接写 U 盘。
+- 所有录音结果默认先保存到设备侧 `/data/record` 下的时间戳目录，不再默认直接写 U 盘；若用户要求阶段性落 U 盘，按每 100 条复制、`sync`、复查数量和大小，通过后再删除 `/data/record` 源分桶。
 - 本地 `record/<task_name>` 只保存串口日志、工具日志、summary、异常记录和脚本副本，不作为音频主存储目录。
 
 ## 默认配置
@@ -34,6 +112,8 @@ description: '用于 D:\revolution4s\obu\bootship 项目的设备侧命令录音
 - 不能按轮次打开/关闭日志串口，也不能只在执行命令时临时打开日志串口。
 - 日志必须覆盖：下电前、下电、上电、开机日志、shell恢复、清理声卡、播音、录音、校验、任务结束。
 - 如果日志串口断开、打开失败或写入失败，必须标记任务异常；不能继续把该任务当作正常压测。
+- 串口等待逻辑必须使用单调递增的绝对 cursor（例如 `total_pos/base_pos`），不能用被截断后的 `len(buffer)` 作为 `wait_for_text` 起点；否则长时间压测时 buffer 达到上限后会把新增串口输出切成空串，误判 shell 未恢复。
+- 串口内存 buffer 可以保留固定窗口，但截断时必须同步维护窗口起点 `base_pos`；`wait_for_text` 要把绝对 cursor 换算到当前窗口偏移，并在日志/summary 中记录 `base_pos/total_pos/truncate_count` 便于排查。
 - 三类串口日志分文件保存，文件名必须带 COM 口和功能，例如：
   - `COM10_创维日志串口.log`
   - `COM8_创维命令串口.log`
@@ -49,7 +129,9 @@ description: '用于 D:\revolution4s\obu\bootship 项目的设备侧命令录音
 - 单个目录最多保存 100 条录音；满 100 条后创建新的时间戳目录继续保存。
 - 录音文件名使用当前时间戳，精确到秒，例如 `20260429102001.pcm`。
 - 路径格式统一为：`/data/record/<任务或分桶时间戳>/<录音时间戳>.pcm`。
-- 任务结束后如需复制到 U 盘，必须先探测实际挂载点，再复制并 `sync`；不要假设 U 盘固定是 `/mnt/media_rw/DA0A-232B` 或 `/mnt/media_rw/sda1`。
+- 任务执行中如需每 100 条复制到 U 盘，必须先探测实际挂载点，再复制到 U 盘 `record/<同名分桶>`，执行 `sync`，复查 U 盘目标目录 PCM 数量必须等于 100，且每条大小必须等于该设备期望大小；复制校验通过后才允许删除 `/data/record/<同名分桶>` 源录音，复制失败或数量/大小不一致时禁止删除源录音。
+- 如果任务中途从旧流程切到“每 100 条复制一次”，第一次触发复制时必须先把设备侧 `/data/record` 下全部 PCM 按原有子目录复制到对应 U 盘 `record/` 下，`sync` 后按相对路径比对源/目标数量和字节数，确认全部一致后才允许清理 `/data/record` 下已复制的 PCM；后续再按 100 条分桶复制。
+- 任务结束后如需复制到 U 盘，仍必须先探测实际挂载点，再复制并 `sync`；不要假设 U 盘固定是 `/mnt/media_rw/DA0A-232B` 或 `/mnt/media_rw/sda1`。
 
 ## 空间检查规则
 
@@ -61,6 +143,9 @@ description: '用于 D:\revolution4s\obu\bootship 项目的设备侧命令录音
 ## 上下电规则
 
 - 完整压测默认包含上下电；只有用户明确说“不用上下电/只连续录音”时，才能跳过上下电。
+- 每次更换设备、串口、switch 编号或重新启动压测前，必须先单独执行一次上下电预检：日志串口和命令/上位机串口必须从下电前开始记录，执行 `uut-switch<编号>.off/on` 后检查两个日志文件都能定位到本轮 `[POWER_TAG]` 和真实重启/恢复相关输出。
+- 上下电预检通过标准：上下电控制串口看到对应 `switch_idx<编号>_set: 0/1` 或等效成功返回；日志串口能看到 boot/reboot/init/SYSRDY/Boot Reason 等重启或初始化信息；命令/上位机串口能看到 U-Boot、kernel、init、console/root shell 恢复等重启链路信息。若任一对应串口没有日志，先排查串口映射，不能直接开始正式压测。
+- 正式压测每一轮也要把 `[POWER_TAG]` 同步写入日志串口文件和命令/上位机串口文件；COM15 上下电控制日志只作为实际命令与返回的独立证据，不能替代 COM10/COM8 等设备日志证据。
 - 每轮上下电命令按本轮 switch 编号生成，例如默认编号 4 时：
   ```text
   uut-switch4.off
@@ -264,3 +349,4 @@ python -X utf8 tools\xmosRecord\run_changhong_quad_record_check.py --task-name t
 python -X utf8 tools\xmosRecord\run_changhong_quad_record_check.py --devices changhong1 --task-name task_$(Get-Date -Format yyyyMMdd_HHmmss)_changhong1_single_debug1 --iterations 1
 python -X utf8 tools\xmosRecord\run_changhong_quad_record_check.py --devices changhong3 --task-name task_$(Get-Date -Format yyyyMMdd_HHmmss)_changhong3_single_debug1 --iterations 1
 ```
+

@@ -1,4 +1,15 @@
-plan.md
-record/
+﻿plan.md
 __pycache__/
 *.py[cod]
+record/task_*/
+record/*.log
+record/*.csv
+record/*.json
+record/*.md
+record/*.txt
+record/*.pcm
+record/*.wav
+record/*.raw
+htmlreport/
+fw/
+*.bin

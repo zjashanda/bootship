@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import re
 import sys
 import threading
 import time
@@ -55,6 +56,7 @@ class DeviceConfig:
     bits: int
     expected_file_bytes: int
     task_remote_dir_name: str | None = None
+    copy_record_root: str | None = None
 
     @property
     def power_off_command(self) -> str:
@@ -100,6 +102,64 @@ def make_bucket_dir(runtime: DeviceRuntime, records_per_dir: int, index: int) ->
             name = datetime.now().strftime("%Y%m%d%H%M%S")
         runtime.bucket_dirs[bucket_index] = f"{runtime.config.remote_record_root.rstrip('/')}/{name}"
     return runtime.bucket_dirs[bucket_index]
+
+
+def record_root_probe_path(remote_record_root: str) -> str:
+    """For USB media paths, wait for the volume mount point before mkdir."""
+    normalized = "/" + remote_record_root.strip("/")
+    parts = normalized.strip("/").split("/")
+    if len(parts) >= 3 and parts[0] == "mnt" and parts[1] == "media_rw":
+        return f"/mnt/media_rw/{parts[2]}"
+    return normalized
+
+
+def wait_for_record_root_ready(
+    host: Any,
+    remote_record_root: str,
+    timeout: float,
+    tool_log: Path,
+    lock: threading.Lock,
+    tag: str,
+) -> dict[str, Any]:
+    if timeout <= 0:
+        return {"ok": True, "skipped": True, "timeout": timeout}
+    probe_path = record_root_probe_path(remote_record_root)
+    marker = f"RECORD_ROOT_READY_{tag}"
+    deadline = time.monotonic() + timeout
+    attempt = 0
+    last_text = ""
+    while time.monotonic() < deadline:
+        attempt += 1
+        command = (
+            f"if [ -d {probe_path} ]; then echo READY:{probe_path}; "
+            f"else echo WAIT:{probe_path}; ls -ld /mnt/media_rw 2>/dev/null; fi; echo {marker}"
+        )
+        _, text, marker_ok = stress.host_marker(host, command, marker, timeout=3.0)
+        last_text = text[-1200:]
+        ready = f"READY:{probe_path}" in text
+        once.append_log(
+            tool_log,
+            lock,
+            (
+                f"[{once.now_text()}] record root ready check attempt={attempt} "
+                f"path={probe_path} ready={ready} marker_ok={marker_ok}\n"
+            ),
+        )
+        if marker_ok and ready:
+            return {
+                "ok": True,
+                "probe_path": probe_path,
+                "attempts": attempt,
+                "detail_tail": last_text,
+            }
+        time.sleep(2.0)
+    return {
+        "ok": False,
+        "probe_path": probe_path,
+        "attempts": attempt,
+        "timeout": timeout,
+        "detail_tail": last_text,
+    }
 
 
 def send_shared_power_commands(
@@ -416,6 +476,18 @@ def run_device_capture(
         if not root_shell["ok"]:
             errors.append("failed to enter root shell")
 
+        record_root_ready = wait_for_record_root_ready(
+            host=runtime.host,
+            remote_record_root=config.remote_record_root,
+            timeout=args.record_root_ready_timeout,
+            tool_log=runtime.tool_log,
+            lock=lock,
+            tag=f"{config.key}_{tag}",
+        )
+        result["record_root_ready"] = record_root_ready
+        if not record_root_ready.get("ok"):
+            errors.append(f"record root not ready: {config.remote_record_root}")
+
         if config.stop_command:
             service_marker = f"{config.key.upper()}_SERVICE_STOPPED_{tag}"
             _, service_text, service_ok = stress.host_marker(
@@ -689,6 +761,343 @@ def check_free_space(
     }
 
 
+def copy_bucket_to_usb(
+    runtime: DeviceRuntime,
+    source_dir: str,
+    expected_count: int,
+    args: argparse.Namespace,
+    lock: threading.Lock,
+) -> dict[str, Any]:
+    config = runtime.config
+    if not config.copy_record_root:
+        return {"ok": True, "skipped": True, "source_dir": source_dir}
+    bucket_name = source_dir.rstrip("/").rsplit("/", 1)[-1]
+    target_dir = f"{config.copy_record_root.rstrip('/')}/{bucket_name}"
+    copy_root_ready = wait_for_record_root_ready(
+        host=runtime.host,
+        remote_record_root=config.copy_record_root,
+        timeout=args.copy_root_ready_timeout,
+        tool_log=runtime.tool_log,
+        lock=lock,
+        tag=f"{config.key}_copy_{bucket_name}",
+    )
+    if not copy_root_ready.get("ok"):
+        return {
+            "ok": False,
+            "source_dir": source_dir,
+            "target_dir": target_dir,
+            "expected_count": expected_count,
+            "copied_count": 0,
+            "copy_root_ready": copy_root_ready,
+            "error": f"copy root not ready: {config.copy_record_root}",
+        }
+    marker = f"COPY_DONE_{config.key}_{datetime.now().strftime('%H%M%S')}"
+    command = (
+        f"mkdir -p {target_dir} && "
+        f"cp -f {source_dir.rstrip('/')}/*.pcm {target_dir}/ && "
+        f"sync && echo COPY_LIST_{config.key} && "
+        f"for f in {target_dir}/*.pcm; do [ -f $f ] && wc -c $f; done && "
+        f"echo COPY_COUNT_{config.key} && "
+        f"ls {target_dir}/*.pcm 2>/dev/null | wc -l && "
+        f"echo {marker}"
+    )
+    once.append_log(
+        runtime.tool_log,
+        lock,
+        f"[{once.now_text()}] {config.key} copy bucket source={source_dir} target={target_dir}\n",
+    )
+    write_ok, text, marker_ok = stress.host_marker(runtime.host, command, marker, timeout=args.copy_timeout)
+    sizes: dict[str, int] = {}
+    for line in text.replace("\r", "\n").splitlines():
+        match = re.search(r"(\d+)\s+(/[^ \t\r\n]+\.pcm)\s*$", line.strip())
+        if match:
+            sizes[match.group(2)] = int(match.group(1))
+    wrong_sizes = {path: size for path, size in sizes.items() if int(size) != int(config.expected_file_bytes)}
+    copied_count = len(sizes)
+    ok = bool(write_ok) and bool(marker_ok) and copied_count == expected_count and not wrong_sizes
+    result = {
+        "ok": ok,
+        "source_dir": source_dir,
+        "target_dir": target_dir,
+        "copy_root_ready": copy_root_ready,
+        "expected_count": expected_count,
+        "copied_count": copied_count,
+        "expected_file_bytes": config.expected_file_bytes,
+        "wrong_sizes": wrong_sizes,
+        "write_ok": write_ok,
+        "marker_ok": marker_ok,
+        "command": command,
+        "detail_tail": text[-4000:],
+    }
+    once.append_log(
+        runtime.tool_log,
+        lock,
+        (
+            f"[{once.now_text()}] {config.key} copy bucket done ok={ok} "
+            f"copied_count={copied_count} expected_count={expected_count} target={target_dir}\n"
+        ),
+    )
+    return result
+
+
+def copy_all_record_root_to_usb(
+    runtime: DeviceRuntime,
+    source_root: str,
+    expected_min_count: int,
+    args: argparse.Namespace,
+    lock: threading.Lock,
+) -> dict[str, Any]:
+    config = runtime.config
+    if not config.copy_record_root:
+        return {"ok": True, "skipped": True, "source_root": source_root}
+    normalized_source = source_root.rstrip("/")
+    target_root = config.copy_record_root.rstrip("/")
+    copy_root_ready = wait_for_record_root_ready(
+        host=runtime.host,
+        remote_record_root=target_root,
+        timeout=args.copy_root_ready_timeout,
+        tool_log=runtime.tool_log,
+        lock=lock,
+        tag=f"{config.key}_copy_all",
+    )
+    if not copy_root_ready.get("ok"):
+        return {
+            "ok": False,
+            "source_root": normalized_source,
+            "target_root": target_root,
+            "expected_min_count": expected_min_count,
+            "source_count": 0,
+            "target_matched_count": 0,
+            "copy_root_ready": copy_root_ready,
+            "error": f"copy root not ready: {target_root}",
+        }
+
+    marker = f"COPY_ALL_DONE_{config.key}_{datetime.now().strftime('%H%M%S')}"
+    command = (
+        f"SRC={normalized_source}; DST={target_root}; "
+        f"mkdir -p $DST && "
+        "find $SRC -type f -name '*.pcm' | while read f; do "
+        'rel=${f#$SRC/}; dir=${rel%/*}; '
+        'if [ "$dir" = "$rel" ]; then mkdir -p "$DST"; else mkdir -p "$DST/$dir"; fi; '
+        'cp -f "$f" "$DST/$rel"; '
+        "done; "
+        f"sync && echo COPY_ALL_SOURCE_{config.key} && "
+        "find $SRC -type f -name '*.pcm' -exec wc -c {} \\; && "
+        f"echo COPY_ALL_TARGET_{config.key} && "
+        "find $DST -type f -name '*.pcm' -exec wc -c {} \\; && "
+        f"echo {marker}"
+    )
+    once.append_log(
+        runtime.tool_log,
+        lock,
+        f"[{once.now_text()}] {config.key} copy all record root source={normalized_source} target={target_root}\n",
+    )
+    write_ok, text, marker_ok = stress.host_marker(runtime.host, command, marker, timeout=args.copy_timeout)
+    source_sizes: dict[str, int] = {}
+    target_sizes: dict[str, int] = {}
+    source_prefix = f"{normalized_source}/"
+    target_prefix = f"{target_root}/"
+    for line in text.replace("\r", "\n").splitlines():
+        match = re.search(r"(\d+)\s+(/[^ \t\r\n]+\.pcm)\s*$", line.strip())
+        if not match:
+            continue
+        size = int(match.group(1))
+        path = match.group(2)
+        if path.startswith(source_prefix):
+            source_sizes[path[len(source_prefix):]] = size
+        elif path.startswith(target_prefix):
+            target_sizes[path[len(target_prefix):]] = size
+
+    missing = sorted(rel for rel in source_sizes if rel not in target_sizes)
+    wrong_sizes = {
+        rel: {"source": source_sizes[rel], "target": target_sizes.get(rel)}
+        for rel in source_sizes
+        if rel in target_sizes and int(source_sizes[rel]) != int(target_sizes[rel])
+    }
+    source_count = len(source_sizes)
+    target_matched_count = sum(1 for rel in source_sizes if rel in target_sizes)
+    ok = (
+        bool(write_ok)
+        and bool(marker_ok)
+        and source_count >= expected_min_count
+        and target_matched_count == source_count
+        and not missing
+        and not wrong_sizes
+    )
+    result = {
+        "ok": ok,
+        "source_root": normalized_source,
+        "target_root": target_root,
+        "copy_root_ready": copy_root_ready,
+        "expected_min_count": expected_min_count,
+        "source_count": source_count,
+        "target_matched_count": target_matched_count,
+        "missing_count": len(missing),
+        "missing": missing[:50],
+        "wrong_sizes": dict(list(wrong_sizes.items())[:50]),
+        "wrong_sizes_count": len(wrong_sizes),
+        "write_ok": write_ok,
+        "marker_ok": marker_ok,
+        "command": command,
+        "detail_tail": text[-6000:],
+    }
+    once.append_log(
+        runtime.tool_log,
+        lock,
+        (
+            f"[{once.now_text()}] {config.key} copy all record root done ok={ok} "
+            f"source_count={source_count} target_matched_count={target_matched_count} target={target_root}\n"
+        ),
+    )
+    return result
+
+
+def delete_source_bucket_after_copy(
+    runtime: DeviceRuntime,
+    source_dir: str,
+    args: argparse.Namespace,
+    lock: threading.Lock,
+) -> dict[str, Any]:
+    config = runtime.config
+    source_root = config.remote_record_root.rstrip("/")
+    copy_root = (config.copy_record_root or "").rstrip("/")
+    normalized_source = source_dir.rstrip("/")
+    if not normalized_source.startswith(f"{source_root}/"):
+        return {
+            "ok": False,
+            "source_dir": source_dir,
+            "error": f"refuse to delete source outside remote root: {source_root}",
+        }
+    if copy_root and (normalized_source == copy_root or normalized_source.startswith(f"{copy_root}/")):
+        return {
+            "ok": False,
+            "source_dir": source_dir,
+            "error": "refuse to delete source because it is inside copy root",
+        }
+
+    marker = f"DELETE_DONE_{config.key}_{datetime.now().strftime('%H%M%S')}"
+    command = (
+        f"rm -f {normalized_source}/*.pcm && "
+        f"rmdir {normalized_source} 2>/dev/null || true; "
+        f"sync && echo DELETE_COUNT_{config.key} && "
+        f"ls {normalized_source}/*.pcm 2>/dev/null | wc -l && "
+        f"echo {marker}"
+    )
+    once.append_log(
+        runtime.tool_log,
+        lock,
+        f"[{once.now_text()}] {config.key} delete source bucket source={normalized_source}\n",
+    )
+    write_ok, text, marker_ok = stress.host_marker(
+        runtime.host,
+        command,
+        marker,
+        timeout=getattr(args, "delete_source_timeout", 300.0),
+    )
+    remaining_count: int | None = None
+    lines = [line.strip() for line in text.replace("\r", "\n").splitlines() if line.strip()]
+    for idx, line in enumerate(lines):
+        if line == f"DELETE_COUNT_{config.key}" and idx + 1 < len(lines):
+            try:
+                remaining_count = int(lines[idx + 1])
+            except ValueError:
+                remaining_count = None
+            break
+    ok = bool(write_ok) and bool(marker_ok) and remaining_count == 0
+    result = {
+        "ok": ok,
+        "source_dir": normalized_source,
+        "remaining_pcm_count": remaining_count,
+        "write_ok": write_ok,
+        "marker_ok": marker_ok,
+        "command": command,
+        "detail_tail": text[-3000:],
+    }
+    once.append_log(
+        runtime.tool_log,
+        lock,
+        (
+            f"[{once.now_text()}] {config.key} delete source bucket done ok={ok} "
+            f"remaining_pcm_count={remaining_count} source={normalized_source}\n"
+        ),
+    )
+    return result
+
+
+def delete_record_root_after_full_copy(
+    runtime: DeviceRuntime,
+    source_root: str,
+    args: argparse.Namespace,
+    lock: threading.Lock,
+) -> dict[str, Any]:
+    config = runtime.config
+    normalized_source = source_root.rstrip("/")
+    copy_root = (config.copy_record_root or "").rstrip("/")
+    if normalized_source not in ("/data/record", config.remote_record_root.rstrip("/")):
+        return {
+            "ok": False,
+            "source_root": normalized_source,
+            "error": "refuse to delete unexpected record root",
+        }
+    if copy_root and (normalized_source == copy_root or normalized_source.startswith(f"{copy_root}/")):
+        return {
+            "ok": False,
+            "source_root": normalized_source,
+            "error": "refuse to delete source because it is inside copy root",
+        }
+
+    marker = f"DELETE_ALL_DONE_{config.key}_{datetime.now().strftime('%H%M%S')}"
+    command = (
+        f"SRC={normalized_source}; "
+        "find $SRC -type f -name '*.pcm' | while read f; do rm -f \"$f\"; done; "
+        "find $SRC -depth -type d | while read d; do "
+        '[ "$d" = "$SRC" ] || rmdir "$d" 2>/dev/null || true; '
+        "done; "
+        f"sync && echo DELETE_ALL_COUNT_{config.key} && "
+        "find $SRC -type f -name '*.pcm' | wc -l && "
+        f"echo {marker}"
+    )
+    once.append_log(
+        runtime.tool_log,
+        lock,
+        f"[{once.now_text()}] {config.key} delete all record root source={normalized_source}\n",
+    )
+    write_ok, text, marker_ok = stress.host_marker(
+        runtime.host,
+        command,
+        marker,
+        timeout=getattr(args, "delete_source_timeout", 300.0),
+    )
+    remaining_count: int | None = None
+    lines = [line.strip() for line in text.replace("\r", "\n").splitlines() if line.strip()]
+    for idx, line in enumerate(lines):
+        if line == f"DELETE_ALL_COUNT_{config.key}" and idx + 1 < len(lines):
+            try:
+                remaining_count = int(lines[idx + 1])
+            except ValueError:
+                remaining_count = None
+            break
+    ok = bool(write_ok) and bool(marker_ok) and remaining_count == 0
+    result = {
+        "ok": ok,
+        "source_root": normalized_source,
+        "remaining_pcm_count": remaining_count,
+        "write_ok": write_ok,
+        "marker_ok": marker_ok,
+        "command": command,
+        "detail_tail": text[-3000:],
+    }
+    once.append_log(
+        runtime.tool_log,
+        lock,
+        (
+            f"[{once.now_text()}] {config.key} delete all record root done ok={ok} "
+            f"remaining_pcm_count={remaining_count} source={normalized_source}\n"
+        ),
+    )
+    return result
+
+
 def build_device_configs(args: argparse.Namespace, base_remote_dir_name: str) -> list[DeviceConfig]:
     configs = [
         DeviceConfig(
@@ -699,13 +1108,13 @@ def build_device_configs(args: argparse.Namespace, base_remote_dir_name: str) ->
             host_port=args.chaoge_host_port,
             host_baud=args.chaoge_host_baud,
             power_prefix=args.chaoge_power_prefix,
-            remote_record_root=args.remote_record_root,
+            remote_record_root=args.chaoge_remote_record_root or args.remote_record_root,
             host_audio_path=args.chaoge_host_audio_path,
             play_command=args.chaoge_play_command,
             tinycap_extra=args.chaoge_tinycap_extra,
             stop_command=args.chaoge_stop_command,
-            setup_commands=[],
-            capture_mode="play_then_cap",
+            setup_commands=[command for command in args.chaoge_setup_command if command],
+            capture_mode=args.chaoge_capture_mode,
             record_seconds=args.chaoge_record_seconds,
             check_delay=args.chaoge_check_delay,
             sample_rate=args.chaoge_sample_rate,
@@ -713,6 +1122,7 @@ def build_device_configs(args: argparse.Namespace, base_remote_dir_name: str) ->
             bits=args.bits,
             expected_file_bytes=args.chaoge_expected_file_bytes,
             task_remote_dir_name=args.chaoge_remote_dir_name or base_remote_dir_name,
+            copy_record_root=args.chaoge_copy_record_root,
         ),
         DeviceConfig(
             key="chuangwei",
@@ -722,13 +1132,13 @@ def build_device_configs(args: argparse.Namespace, base_remote_dir_name: str) ->
             host_port=args.chuangwei_host_port,
             host_baud=args.chuangwei_host_baud,
             power_prefix=args.chuangwei_power_prefix,
-            remote_record_root=args.remote_record_root,
+            remote_record_root=args.chuangwei_remote_record_root or args.remote_record_root,
             host_audio_path=args.chuangwei_host_audio_path,
             play_command=args.chuangwei_play_command,
             tinycap_extra=args.chuangwei_tinycap_extra,
             stop_command=args.chuangwei_stop_command,
             setup_commands=[command for command in args.chuangwei_setup_command if command],
-            capture_mode="cap_then_play",
+            capture_mode=args.chuangwei_capture_mode,
             record_seconds=args.chuangwei_record_seconds,
             check_delay=args.chuangwei_check_delay,
             sample_rate=args.chuangwei_sample_rate,
@@ -736,6 +1146,7 @@ def build_device_configs(args: argparse.Namespace, base_remote_dir_name: str) ->
             bits=args.bits,
             expected_file_bytes=args.chuangwei_expected_file_bytes,
             task_remote_dir_name=args.chuangwei_remote_dir_name or base_remote_dir_name,
+            copy_record_root=args.chuangwei_copy_record_root,
         ),
     ]
     if args.devices == "chaoge":
@@ -760,6 +1171,7 @@ def main() -> int:
     parser.add_argument("--boot-timeout", type=float, default=90.0)
     parser.add_argument("--stable-wait", type=float, default=10.0)
     parser.add_argument("--remote-record-root", default="/data/record")
+    parser.add_argument("--record-root-ready-timeout", type=float, default=0.0)
     parser.add_argument("--records-per-dir", type=int, default=100)
     parser.add_argument("--capture-start-timeout", type=float, default=15.0)
     parser.add_argument("--play-retry-count", type=int, default=10)
@@ -773,6 +1185,12 @@ def main() -> int:
     parser.add_argument("--after-stop-wait", type=float, default=3.0)
     parser.add_argument("--disk-check-interval", type=int, default=10)
     parser.add_argument("--min-free-bytes", type=int, default=1_073_741_824)
+    parser.add_argument("--copy-timeout", type=float, default=3600.0)
+    parser.add_argument("--copy-root-ready-timeout", type=float, default=120.0)
+    parser.add_argument("--copy-all-record-root-on-first-copy", action="store_true")
+    parser.add_argument("--delete-source-after-copy", action="store_true")
+    parser.add_argument("--delete-source-timeout", type=float, default=300.0)
+    parser.add_argument("--stop-on-source-delete-fail", action="store_true")
     parser.add_argument("--stop-at", default=None)
     parser.add_argument("--min-start-seconds", type=float, default=0.0)
 
@@ -781,9 +1199,13 @@ def main() -> int:
     parser.add_argument("--chaoge-host-port", default="COM14")
     parser.add_argument("--chaoge-host-baud", type=int, default=115200)
     parser.add_argument("--chaoge-power-prefix", default="uut-switch4")
+    parser.add_argument("--chaoge-remote-record-root", default=None)
+    parser.add_argument("--chaoge-copy-record-root", default=None)
     parser.add_argument("--chaoge-host-audio-path", default="/data/sao40s.wav")
     parser.add_argument("--chaoge-play-command", default="tinyplay /data/sao40s.wav &")
     parser.add_argument("--chaoge-stop-command", default="stop iflytek_audio_middleware")
+    parser.add_argument("--chaoge-setup-command", action="append", default=[])
+    parser.add_argument("--chaoge-capture-mode", choices=("play_then_cap", "cap_then_play"), default="play_then_cap")
     parser.add_argument("--chaoge-sample-rate", type=int, default=16000)
     parser.add_argument("--chaoge-tinycap-extra", default="-d 0 -c 8 -r 16000 -b 16 -p 512 -T 50")
     parser.add_argument("--chaoge-record-seconds", type=float, default=50.0)
@@ -796,10 +1218,13 @@ def main() -> int:
     parser.add_argument("--chuangwei-host-port", default="COM12")
     parser.add_argument("--chuangwei-host-baud", type=int, default=921600)
     parser.add_argument("--chuangwei-power-prefix", default="uut-switch3")
+    parser.add_argument("--chuangwei-remote-record-root", default=None)
+    parser.add_argument("--chuangwei-copy-record-root", default=None)
     parser.add_argument("--chuangwei-host-audio-path", default="/data/sao40s.wav")
     parser.add_argument("--chuangwei-play-command", default="tinyplay /data/sao40s.wav -D 0 -d 2 &")
     parser.add_argument("--chuangwei-stop-command", default="stop audioserver")
     parser.add_argument("--chuangwei-setup-command", action="append", default=["tinymix -D 0 0 110"])
+    parser.add_argument("--chuangwei-capture-mode", choices=("play_then_cap", "cap_then_play"), default="cap_then_play")
     parser.add_argument("--chuangwei-sample-rate", type=int, default=48000)
     parser.add_argument("--chuangwei-tinycap-extra", default="-D 0 -d 2 -c 8 -r 48000 -b 16 -T 30")
     parser.add_argument("--chuangwei-record-seconds", type=float, default=30.0)
